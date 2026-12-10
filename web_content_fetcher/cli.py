@@ -108,7 +108,7 @@ def build_parser() -> argparse.ArgumentParser:
     fetch.add_argument("--chrome-user-data-dir", default="", help="Chrome User Data dir to reuse logged-in state.")
     fetch.add_argument("--browser-executable", default="", help="Browser executable path.")
     fetch.add_argument("--storage-state", default="", help="Playwright storageState JSON file.")
-    fetch.add_argument("--wait-until", default="load", choices=["load", "domcontentloaded", "networkidle", "commit"])
+    fetch.add_argument("--wait-until", default="domcontentloaded", choices=["load", "domcontentloaded", "networkidle", "commit"])
     fetch.add_argument("--auto-scroll", action="store_true", help="Scroll the browser page before extraction.")
     fetch.add_argument("--dismiss-obstructive-overlays", dest="dismiss_obstructive_overlays", action="store_true", default=True, help="Close obvious ad/promo overlays before extraction; default on.")
     fetch.add_argument("--no-dismiss-obstructive-overlays", dest="dismiss_obstructive_overlays", action="store_false", help="Do not close obstructive overlays before extraction.")

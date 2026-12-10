@@ -197,6 +197,7 @@ def summarize_result(index: int, result: FetchResult) -> dict[str, Any]:
         "transport": result.transport,
         "transport_ok": result.transport_ok,
         "content_ok": result.content_ok,
+        "usability": result.build_usability_summary(),
         "http_status": result.http_status,
         "title": result.title,
         "strategy": site_strategy.get("site_key", ""),

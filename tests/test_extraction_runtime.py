@@ -19,7 +19,7 @@ class ExtractionRuntimeTests(unittest.TestCase):
         result = _extract_trafilatura(self.html, url='https://example.test/source', title='Synthetic route')
         route = result.metadata['extraction_runtime']
         self.assertEqual(route['route'], 'private')
-        self.assertEqual(route['trafilatura'], '2.3.1')
+        self.assertEqual(route['trafilatura'], '2.4.0')
         self.assertEqual(Path(route['python']).resolve(), Path(self.config['python']).resolve())
         self.assertIn('original evidence', result.text)
 

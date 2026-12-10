@@ -16,7 +16,7 @@ class DocumentRoute:
     fetch_profile: str = "generic"
     use_browser: bool = False
     browser_auto_scroll: bool = False
-    browser_wait_until: str = "load"
+    browser_wait_until: str = "domcontentloaded"
     browser_scroll_steps: int = 8
     browser_settle_ms: int = 700
     browser_dismiss_obstructive_overlays: bool = True
@@ -34,7 +34,7 @@ def classify_document_url(url: str) -> DocumentRoute:
         fetch_profile=strategy.fetch_profile,
         use_browser=bool(options.get("use_browser", False)),
         browser_auto_scroll=bool(options.get("browser_auto_scroll", False)),
-        browser_wait_until=str(options.get("browser_wait_until", "load")),
+        browser_wait_until=str(options.get("browser_wait_until", "domcontentloaded")),
         browser_scroll_steps=int(options.get("browser_scroll_steps", 8)),
         browser_settle_ms=int(options.get("browser_settle_ms", 700)),
         browser_dismiss_obstructive_overlays=bool(options.get("browser_dismiss_obstructive_overlays", True)),

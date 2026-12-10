@@ -40,7 +40,7 @@ from .diagnostics import (
     script_urls_from_html,
     summarize_json_response,
 )
-from .extractors import extract_content, quality_for
+from .extractors import clean_text, detect_upstream_error_page, extract_content, quality_for, strip_data_uri_noise
 from .firecrawl_backend import FirecrawlRequest, run_firecrawl
 from .monolith_backend import MonolithRequest, run_monolith
 from .feishu_export import (
@@ -92,7 +92,7 @@ class FetchRequest:
     browser_user_data_dir: str = ""
     browser_executable_path: str = ""
     browser_storage_state: str = ""
-    browser_wait_until: str = "load"
+    browser_wait_until: str = "domcontentloaded"
     browser_auto_scroll: bool = False
     browser_scroll_steps: int = 8
     browser_settle_ms: int = 700
@@ -186,19 +186,124 @@ class FetchResult:
     def assess_validity(self) -> None:
         if self.transport_ok is None:
             self.transport_ok = 200 <= self.http_status < 300 if self.http_status is not None else self.transport != "none" and self.status != "failed"
+        upstream_error = detect_upstream_error_page(
+            self.extracted_text,
+            title=self.title,
+            url=self.final_url or self.requested_url,
+            http_status=self.http_status,
+        )
+        if isinstance(self.extraction_quality, dict):
+            self.extraction_quality.setdefault("effective_text_chars", upstream_error["effective_text_chars"])
+        if upstream_error["detected"]:
+            if isinstance(self.extraction_quality, dict):
+                self.extraction_quality["upstream_error_page_detected"] = True
+                self.extraction_quality["upstream_error_reason"] = upstream_error["reason"]
+                self.extraction_quality["effective_text_chars"] = upstream_error["effective_text_chars"]
+                self.extraction_quality["status"] = "upstream_error_page"
+        upstream_blocked = bool(
+            upstream_error["detected"]
+            or self.extraction_quality.get("upstream_error_page_detected")
+            or self.extraction_quality.get("status") == "upstream_error_page"
+        )
         self.content_ok = bool(
             self.transport_ok and self.extracted_text.strip()
             and not self.payload.get("binary") and not self.payload.get("truncated")
+            and not upstream_blocked
             and not self.extraction_quality.get("login_redirect_detected")
             and not self.extraction_quality.get("document_identity_mismatch")
             and not self.extraction_quality.get("spa_shell_detected")
             and not self.extraction_quality.get("access_blocked")
             and not self.extraction_quality.get("dom_link_text_missing")
             and not self.extraction_quality.get("dom_body_text_missing")
-            and self.extraction_quality.get("status") not in {"empty", "too_short", "shell", "suspect_shell", "login_required"}
+            and self.extraction_quality.get("status") not in {"empty", "too_short", "shell", "suspect_shell", "login_required", "upstream_error_page"}
         )
-        if self.status == "ok" and not self.content_ok:
+        if upstream_blocked and self.status in {"ok", "partial"}:
+            self.status = "failed"
+        elif self.status == "ok" and not self.content_ok:
             self.status = "partial" if self.transport_ok else "failed"
+
+    def build_usability_summary(self) -> dict[str, Any]:
+        """Read-only structured classification that preserves fail-closed status while distinguishing usable partial bodies from real failures."""
+        quality = self.extraction_quality if isinstance(self.extraction_quality, dict) else {}
+        effective_chars = quality.get("effective_text_chars")
+        if not isinstance(effective_chars, int):
+            effective_chars = len(clean_text(strip_data_uri_noise(self.extracted_text)))
+        upstream_blocked = bool(
+            quality.get("upstream_error_page_detected")
+            or quality.get("status") == "upstream_error_page"
+        )
+        usable_after_transport = bool(
+            self.transport_ok
+            and effective_chars >= 200
+            and not self.payload.get("binary")
+            and not upstream_blocked
+            and not quality.get("access_blocked")
+        )
+        non_fatal_prefixes = (
+            "firecrawl_auto_fallback_skipped:",
+            "extraction:browser_visible_dom_used",
+            "fallback:",
+        )
+        fallback_non_fatal_prefixes = (
+            "browser_fallback:",
+            "jina_reader_fallback:",
+            "firecrawl_auto_fallback:",
+        )
+        non_fatal_notes: list[str] = []
+        fatal_errors: list[str] = []
+        for item in self.errors or []:
+            text = str(item)
+            if text.startswith(non_fatal_prefixes) or (usable_after_transport and text.startswith(fallback_non_fatal_prefixes)):
+                non_fatal_notes.append(text)
+            else:
+                fatal_errors.append(text)
+        firecrawl_auto = ((self.site_data or {}).get("fallback") or {}).get("firecrawl_auto") if isinstance(self.site_data, dict) else None
+        if isinstance(firecrawl_auto, dict) and firecrawl_auto.get("skipped") and firecrawl_auto.get("reason"):
+            skip_note = f"firecrawl_auto_fallback_skipped:{firecrawl_auto['reason']}"
+            if skip_note not in non_fatal_notes:
+                non_fatal_notes.append(skip_note)
+        err_joined = " ".join(fatal_errors).lower()
+        if self.status == "ok" and self.content_ok:
+            tier = "ok"
+            failure_category = ""
+        elif upstream_blocked:
+            tier = "failed"
+            failure_category = "upstream_error_page"
+        elif self.status == "access_blocked" or quality.get("access_blocked"):
+            tier = "failed"
+            failure_category = "access_blocked"
+        elif not self.transport_ok:
+            tier = "failed"
+            failure_category = "ssl_error" if ("ssl" in err_joined or "certificate" in err_joined) else "transport_error"
+        elif quality.get("login_redirect_detected") or quality.get("status") == "login_required":
+            tier = "failed"
+            failure_category = "login_required"
+        elif quality.get("document_identity_mismatch"):
+            tier = "failed"
+            failure_category = "document_identity_mismatch"
+        elif quality.get("spa_shell_detected") or quality.get("status") in {"shell", "suspect_shell"}:
+            tier = "failed"
+            failure_category = "spa_shell"
+        elif self.status == "partial" and effective_chars >= 200 and not self.payload.get("binary"):
+            tier = "partial_usable"
+            if quality.get("dom_link_text_missing") or quality.get("dom_body_text_missing"):
+                failure_category = "partial_dom_gap"
+            elif self.payload.get("truncated"):
+                failure_category = "payload_truncated"
+            else:
+                failure_category = "partial_degraded"
+        else:
+            tier = "failed"
+            failure_category = "empty_or_too_short" if effective_chars < 200 else "fetch_failed"
+        return {
+            "tier": tier,
+            "usable_for_review": tier in {"ok", "partial_usable"},
+            "effective_text_chars": effective_chars,
+            "failure_category": failure_category,
+            "upstream_error_reason": str(quality.get("upstream_error_reason") or ""),
+            "non_fatal_notes": non_fatal_notes,
+            "fatal_errors": fatal_errors,
+        }
 
     def to_dict(self, *, include_raw: bool = False) -> dict[str, Any]:
         self.assess_validity()
@@ -214,6 +319,7 @@ class FetchResult:
         data["archive_home_path"] = archive.get("archive_home_path", "")
         data["structured_path"] = archive.get("structured_path", "")
         data["image_gallery_path"] = archive.get("image_gallery_path", "")
+        data["usability"] = self.build_usability_summary()
         if not include_raw:
             data.pop("raw_snapshot", None)
         return data
@@ -429,6 +535,30 @@ def _write_json_api_artifacts(result: FetchResult) -> None:
 
 
 def _augment_quality_diagnostics(result: FetchResult, raw: str) -> None:
+    upstream = detect_upstream_error_page(
+        result.extracted_text,
+        title=result.title,
+        url=result.final_url or result.requested_url,
+        http_status=result.http_status,
+        raw_html=raw,
+    )
+    if upstream["detected"] or (result.extraction_quality or {}).get("upstream_error_page_detected"):
+        reason = str(upstream.get("reason") or (result.extraction_quality or {}).get("upstream_error_reason") or "upstream_error_page")
+        result.site_data.setdefault("diagnostics", {})["upstream_error_page"] = upstream
+        reasons = list((result.extraction_quality or {}).get("reasons") or [])
+        reasons.append(f"upstream error or challenge page detected: {reason}")
+        result.extraction_quality = {
+            **(result.extraction_quality or {}),
+            "status": "upstream_error_page",
+            "upstream_error_page_detected": True,
+            "upstream_error_reason": reason,
+            "effective_text_chars": int(upstream.get("effective_text_chars") or 0),
+            "reasons": list(dict.fromkeys(str(item) for item in reasons if str(item))),
+            "recommendation": "upstream returned an error or challenge page; retry later or use an official API/export route",
+        }
+        err_tag = f"upstream_error_or_challenge:{reason}"
+        if err_tag not in result.errors:
+            result.errors.append(err_tag)
     identity = detect_document_mismatch(result.requested_url, result.final_url)
     if identity["detected"]:
         result.site_data.setdefault("diagnostics", {})["document_identity"] = identity
@@ -1880,7 +2010,12 @@ def _quality_needs_browser_fallback(result: FetchResult) -> bool:
         return False
     if result.payload.get("binary") or result.payload.get("truncated"):
         return False
-    if result.extraction_quality.get("access_blocked") or result.extraction_quality.get("document_identity_mismatch"):
+    if (
+        result.extraction_quality.get("access_blocked")
+        or result.extraction_quality.get("document_identity_mismatch")
+        or result.extraction_quality.get("upstream_error_page_detected")
+        or result.extraction_quality.get("status") == "upstream_error_page"
+    ):
         return False
     quality_status = str((result.extraction_quality or {}).get("status") or "")
     return quality_status in {"empty", "too_short", "suspect_shell", "suspect_incomplete"}
@@ -1892,7 +2027,7 @@ def _browser_result_has_preservable_evidence(result: FetchResult) -> bool:
     return bool(
         result.image_assets
         or result.browser_visible_blocks
-        or len(" ".join((result.extracted_text or "").split())) >= 500
+        or len(" ".join(strip_data_uri_noise(result.extracted_text or "").split())) >= 500
     )
 
 
@@ -1972,6 +2107,16 @@ def _try_auto_firecrawl_fallback(request: FetchRequest, errors: list[str], resul
     block_reason = _auto_firecrawl_block_reason(request, result)
     if block_reason:
         note = f"firecrawl_auto_fallback_skipped:{block_reason}"
+        if block_reason.startswith("missing_firecrawl_api_key_env:"):
+            if result is not None:
+                result.site_data.setdefault("fallback", {})["firecrawl_auto"] = {
+                    "used": False,
+                    "skipped": True,
+                    "reason": block_reason,
+                    "api_key_env": request.firecrawl_api_key_env or "FIRECRAWL_API_KEY",
+                    "non_fatal": True,
+                }
+            return None
         errors.append(note)
         if result is not None and note not in result.errors:
             result.errors = [*result.errors, note]
@@ -2010,8 +2155,8 @@ def _fallback_reason(result: FetchResult) -> str:
 
 
 def _visible_markdown_is_better(visible_markdown: str, extracted: str, quality: dict[str, Any] | None) -> bool:
-    visible_chars = len(" ".join(str(visible_markdown or "").split()))
-    extracted_chars = len(" ".join(str(extracted or "").split()))
+    visible_chars = len(" ".join(strip_data_uri_noise(str(visible_markdown or "")).split()))
+    extracted_chars = len(" ".join(strip_data_uri_noise(str(extracted or "")).split()))
     if visible_chars < 80:
         return False
     quality_status = str((quality or {}).get("status") or "")
@@ -2021,8 +2166,8 @@ def _visible_markdown_is_better(visible_markdown: str, extracted: str, quality: 
 
 
 def _browser_visible_can_replace_extracted(visible_markdown: str, extracted: str) -> bool:
-    visible_chars = len(" ".join(str(visible_markdown or "").split()))
-    extracted_chars = len(" ".join(str(extracted or "").split()))
+    visible_chars = len(" ".join(strip_data_uri_noise(str(visible_markdown or "")).split()))
+    extracted_chars = len(" ".join(strip_data_uri_noise(str(extracted or "")).split()))
     if visible_chars < 80:
         return False
     if extracted_chars < 80:
@@ -2038,7 +2183,7 @@ def _browser_visible_quality(
     metadata: dict[str, Any] | None = None,
     original_quality: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    text_chars = len(" ".join(str(markdown or "").split()))
+    text_chars = len(" ".join(strip_data_uri_noise(str(markdown or "")).split()))
     quality = quality_for(markdown, title=title, url=url, engine="browser_visible_dom", metadata=metadata)
     if quality.get("status") == "ok" and text_chars < 200:
         quality = {
@@ -3488,13 +3633,13 @@ def _apply_capture_completeness(result: FetchResult, raw: str) -> None:
         quality.update(status="access_blocked", access_blocked=True,
                        recommendation=report["manual_capture"]["instructions"],
                        recovery_hints=["manual_capture_required"])
-    elif report["dom_links"]["missing"]:
+    elif report["dom_links"]["missing"] and not quality.get("upstream_error_page_detected"):
         quality.update(status="suspect_incomplete", dom_link_text_missing=True,
                        recommendation=report["manual_capture"]["instructions"])
         if result.status == "ok":
             result.status = "partial"
     if report.get("text_blocks", {}).get("missing") or report.get("text_blocks", {}).get("budget_exceeded"):
-        if result.status != "access_blocked":
+        if result.status != "access_blocked" and not quality.get("upstream_error_page_detected"):
             quality.update(status="suspect_incomplete", dom_body_text_missing=True,
                            recommendation=report["manual_capture"].get("instructions", "Review saved body blocks"))
             if result.status == "ok":

@@ -683,16 +683,139 @@ def _is_useful(result: ExtractionResult, *, title: str = "", url: str = "") -> b
     return quality.get("status") == "ok"
 
 
+_DATA_URI_RE = re.compile(r"data:[a-zA-Z0-9.+/-]+;base64,[A-Za-z0-9+/=_-]+", re.I)
+
+_UPSTREAM_ERROR_TITLE_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("unicorn! · github", "github_503_unicorn"),
+    ("unicorn! - github", "github_503_unicorn"),
+    ("unicorn! — github", "github_503_unicorn"),
+    ("attention required! | cloudflare", "cloudflare_challenge"),
+    ("just a moment...", "cloudflare_challenge"),
+    ("503 service unavailable", "http_503_error_page"),
+    ("503 service temporarily unavailable", "http_503_error_page"),
+    ("502 bad gateway", "http_502_error_page"),
+    ("504 gateway time-out", "http_504_error_page"),
+    ("504 gateway timeout", "http_504_error_page"),
+    ("403 forbidden", "http_403_error_page"),
+    ("429 too many requests", "http_429_rate_limit_page"),
+    ("500 internal server error", "http_500_error_page"),
+)
+
+_UPSTREAM_5XX_BODY_MARKERS: tuple[str, ...] = (
+    "service unavailable",
+    "temporarily unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "gateway time-out",
+    "internal server error",
+    "taking way too long to load",
+    "whoa there!",
+    "cloudflare",
+    "nginx",
+    "openresty",
+    "akamai",
+    "cloudfront",
+    "fastly",
+    "just a moment",
+    "attention required",
+    "checking your browser",
+    "sorry, you have been blocked",
+    "too many requests",
+)
+
+
+def strip_data_uri_noise(text: str) -> str:
+    """Remove embedded base64 data URIs before measuring readable text length."""
+    if not text or "base64," not in text.lower():
+        return text or ""
+    return _DATA_URI_RE.sub(" ", text)
+
+
+def detect_upstream_error_page(
+    text: str,
+    *,
+    title: str = "",
+    url: str = "",
+    http_status: int | None = None,
+    raw_html: str = "",
+) -> dict[str, Any]:
+    """Detect upstream 5xx/challenge/Unicorn error pages without being fooled by base64 payload size."""
+    effective_cleaned = clean_text(strip_data_uri_noise(text))
+    effective_chars = len(effective_cleaned)
+    lowered_title = " ".join((title or "").lower().split())
+    lowered_text = effective_cleaned.lower()
+    lowered_raw = (raw_html or "").lower()
+    host = urlparse(url or "").netloc.lower()
+
+    reason = ""
+    if "unicorn! · github" in lowered_title or "unicorn! - github" in lowered_title or "unicorn! — github" in lowered_title:
+        reason = "github_503_unicorn"
+    elif (
+        ("github.com" in host or "github" in lowered_title)
+        and ("this page is taking way too long to load" in lowered_text or "this page is taking way too long to load" in lowered_raw)
+        and effective_chars < 1500
+    ):
+        reason = "github_503_unicorn"
+    elif effective_chars < 1200:
+        for pattern, code in _UPSTREAM_ERROR_TITLE_PATTERNS:
+            if pattern in lowered_title:
+                reason = code
+                break
+        if not reason and (
+            lowered_title == "attention required!"
+            or (
+                "attention required!" in lowered_title
+                and any(marker in (lowered_text + " " + lowered_raw) for marker in ("cloudflare", "you have been blocked", "ray id", "cf-error-details"))
+            )
+        ):
+            reason = "cloudflare_challenge"
+        if not reason and (
+            "checking your browser before accessing" in lowered_text
+            or "sorry, you have been blocked" in lowered_text
+            or (
+                "/cdn-cgi/challenge-platform" in lowered_raw
+                and any(marker in (lowered_text + " " + lowered_raw) for marker in ("enable javascript and cookies", "verify you are human", "just a moment"))
+            )
+        ):
+            reason = "cloudflare_challenge"
+        if not reason and effective_chars < 500:
+            for pattern, code in _UPSTREAM_ERROR_TITLE_PATTERNS[5:]:
+                if lowered_text.startswith(pattern):
+                    reason = code
+                    break
+        if not reason and http_status in {500, 502, 503, 504}:
+            combined = f"{lowered_title} {lowered_text}"
+            if effective_chars < 200 or any(marker in combined for marker in _UPSTREAM_5XX_BODY_MARKERS):
+                reason = f"http_{http_status}_upstream_error"
+
+    return {
+        "detected": bool(reason),
+        "reason": reason,
+        "effective_text_chars": effective_chars,
+    }
+
+
 def quality_for(text: str, *, title: str = "", url: str = "", engine: str = "", metadata: dict[str, Any] | None = None) -> dict[str, Any]:
     cleaned = clean_text(text)
     text_chars = len(cleaned)
     metadata = metadata or {}
+    http_status = metadata.get("http_status")
+    upstream_error = detect_upstream_error_page(
+        text,
+        title=title,
+        url=url,
+        http_status=http_status if isinstance(http_status, int) else None,
+    )
+    effective_text_chars = int(upstream_error["effective_text_chars"])
     reasons: list[str] = []
     status = "ok"
-    if text_chars == 0:
+    if upstream_error["detected"]:
+        status = "upstream_error_page"
+        reasons.append(f"upstream error or challenge page detected: {upstream_error['reason']}")
+    elif effective_text_chars == 0:
         status = "empty"
         reasons.append("no extracted text")
-    elif text_chars < MIN_USEFUL_CHARS:
+    elif effective_text_chars < MIN_USEFUL_CHARS:
         status = "too_short"
         reasons.append(f"extracted text shorter than {MIN_USEFUL_CHARS} chars")
 
@@ -725,10 +848,10 @@ def quality_for(text: str, *, title: str = "", url: str = "", engine: str = "", 
             or "title: lark - log in" in lowered_text
         )
     )
-    if feishu_login_shell:
+    if status != "upstream_error_page" and feishu_login_shell:
         status = "suspect_shell"
         reasons.append("feishu/lark login shell likely needs browser login or document permission")
-    if text_chars < 300 and (dynamic_doc_hint or shell_text_hint):
+    if status != "upstream_error_page" and effective_text_chars < 300 and (dynamic_doc_hint or shell_text_hint):
         status = "suspect_shell"
         reasons.append("dynamic document shell likely needs browser/session/backend fallback")
 
@@ -759,15 +882,21 @@ def quality_for(text: str, *, title: str = "", url: str = "", engine: str = "", 
             reasons.append("browser-visible document extraction produced fewer than 3 content blocks")
 
     recommendation = ""
-    if status in {"empty", "too_short", "suspect_shell", "suspect_incomplete"}:
+    if status == "upstream_error_page":
+        recommendation = "upstream returned an error or challenge page; retry later or use an official API/export route"
+    elif status in {"empty", "too_short", "suspect_shell", "suspect_incomplete"}:
         recommendation = "retry with browser/profile or a site-specific backend such as Crawl4AI"
     quality = {
         "engine": engine,
         "status": status,
         "text_chars": text_chars,
+        "effective_text_chars": effective_text_chars,
         "reasons": reasons,
         "recommendation": recommendation,
     }
+    if upstream_error["detected"]:
+        quality["upstream_error_page_detected"] = True
+        quality["upstream_error_reason"] = upstream_error["reason"]
     if structure_summary:
         quality["structure"] = structure_summary
     return quality

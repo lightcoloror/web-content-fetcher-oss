@@ -15,7 +15,7 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
 ]
 dependencies = [
-    "trafilatura>=2.0.0",
+    "trafilatura>=2.4.0,<2.5",
     "readability-lxml>=0.8.1",
     "markdown-it-py>=3.0.0",
 ]
@@ -24,13 +24,13 @@ dependencies = [
 test = ["pytest>=8.2,<10", "Pillow>=10"]
 browser = ["playwright>=1.52"]
 crawl4ai = ["crawl4ai>=0.8.0"]
-attachments = ["markitdown>=0.1.0"]
+attachments = ["markitdown>=0.1.9,<0.2"]
 scrapling = ["scrapling>=0.4.9"]
 crawlee = ["crawlee[playwright]>=1.8.0"]
 all = [
     "playwright>=1.52",
     "crawl4ai>=0.8.0",
-    "markitdown>=0.1.0",
+    "markitdown>=0.1.9,<0.2",
     "scrapling>=0.4.9",
     "crawlee[playwright]>=1.8.0",
 ]

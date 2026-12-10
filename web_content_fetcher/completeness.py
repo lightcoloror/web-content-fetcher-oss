@@ -24,10 +24,20 @@ def access_boundary(raw: str, final_url: str = '', http_status: int | None = Non
             'automatic_retry_allowed': not bool(reason), 'login_requirement': 'unknown'}
 
 
-def _text(node: Node) -> str:
+_PERMALINK_CLASSES = {'headerlink', 'anchor-link', 'anchorjs-link'}
+_PERMALINK_SYMBOLS = {'¶', '§', '#', '🔗', '⚓'}
+_HEADING_TAGS = {'h1', 'h2', 'h3', 'h4', 'h5', 'h6'}
+
+
+def _text(node: Node, *, body: Node | None = None, skip_excluded: bool = False) -> str:
     if node.tag in IGNORED_TEXT_TAGS:
         return ''
-    return ''.join(_text(part) if isinstance(part, Node) else str(part) for part in node.contents)
+    if skip_excluded and _excluded(node, body):
+        return ''
+    return ''.join(
+        _text(part, body=body, skip_excluded=skip_excluded) if isinstance(part, Node) else str(part)
+        for part in node.contents
+    )
 
 
 def _normal(text: str) -> str:
@@ -90,7 +100,24 @@ def _excluded(node: Node, body: Node | None) -> str:
             return 'non_body_metadata'
         if current.attr('aria-hidden') == 'true' or 'hidden' in current.attrs:
             return 'explicitly_hidden'
+        if current.tag == 'a' and (
+            current.classes() & _PERMALINK_CLASSES
+            or (
+                any(p.tag in _HEADING_TAGS for p in _parents(current))
+                and _text(current).strip() in _PERMALINK_SYMBOLS
+            )
+        ):
+            return 'decorative_heading_permalink'
     return ''
+
+
+def _iter_nodes_visual_order(node: Node):
+    yield node
+    children = node.children
+    if node.tag == 'table':
+        children = [c for c in children if c.tag != 'tfoot'] + [c for c in children if c.tag == 'tfoot']
+    for child in children:
+        yield from _iter_nodes_visual_order(child)
 
 
 def _position(node, index):
@@ -105,15 +132,20 @@ def _position(node, index):
 
 def compare_body_blocks(body: Node | None, extracted_text: str) -> dict:
     plain = _normal(_markdown_text(extracted_text))
-    nodes = list(islice(iter_nodes(body), 20001)) if body else []
+    dom_nodes = list(islice(iter_nodes(body), 20001)) if body else []
+    dom_index = {id(node): index for index, node in enumerate(dom_nodes, 1)}
+    visual_nodes = list(islice(_iter_nodes_visual_order(body), 20001)) if body else []
     blocks, cursor = [], 0
-    for index, node in enumerate(nodes, 1):
+    for node in visual_nodes:
+        index = dom_index.get(id(node))
+        if index is None:
+            continue
         if _excluded(node, body) or node.tag not in {'p', 'li', 'pre', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'td', 'th', 'figcaption'}:
             continue
         # A block with nested blocks is checked at its leaves to avoid double counting.
         if any(n is not node and n.tag in {'p', 'li', 'pre', 'td', 'th'} for n in iter_nodes(node)):
             continue
-        text = _text(node).strip()
+        text = _text(node, body=body, skip_excluded=True).strip()
         normalized = _normal(text)
         if not normalized:
             continue
@@ -126,7 +158,7 @@ def compare_body_blocks(body: Node | None, extracted_text: str) -> dict:
             'match': 'matched_in_source_order' if offset >= 0 else 'missing_or_out_of_order'})
     missing = [b for b in blocks if b['output_normalized_span'] is None]
     return {'scope': 'saved_body_text_blocks', 'checked_blocks': len(blocks),
-            'budget_exceeded': len(nodes) > 20000, 'nodes': blocks,
+            'budget_exceeded': len(dom_nodes) > 20000, 'nodes': blocks,
             'missing_block_sha256': [b['normalized_sha256'] for b in missing], 'missing': missing,
             'comparison_text_sha256': hashlib.sha256(plain.encode()).hexdigest()}
 

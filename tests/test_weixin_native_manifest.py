@@ -3,8 +3,11 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import tempfile
 import unittest
+import uuid
+from contextlib import contextmanager
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -22,6 +25,23 @@ from web_content_fetcher.weixin_native_manifest import (
 
 WORKBUDDY_ROOT = Path(os.environ.get("WCF_WORKBUDDY_FIXTURE_ROOT") or "__missing_fixture__")
 WORKBUDDY_MANIFEST = WORKBUDDY_ROOT / "native_document_manifest.json"
+
+
+@contextmanager
+def managed_tempdir():
+    configured = os.environ.get("WCF_TEST_TMPDIR", "").strip()
+    if not configured:
+        with tempfile.TemporaryDirectory() as value:
+            yield value
+        return
+    parent = Path(configured)
+    parent.mkdir(parents=True, exist_ok=True)
+    target = parent / f"weixin-native-manifest-{uuid.uuid4().hex}"
+    target.mkdir()
+    try:
+        yield str(target)
+    finally:
+        shutil.rmtree(target, ignore_errors=True)
 
 
 class WeixinNativeManifestTests(unittest.TestCase):
@@ -86,8 +106,7 @@ class WeixinNativeManifestTests(unittest.TestCase):
         self.assertEqual(manifest["integrity"]["status"], "ok")
 
     def test_materialize_copies_original_resource_and_keeps_neutral_contract(self):
-        temp_root = os.environ.get("WCF_TEST_TMPDIR") or None
-        with tempfile.TemporaryDirectory(dir=temp_root) as tmp:
+        with managed_tempdir() as tmp:
             root = Path(tmp)
             source = root / "source"
             target = root / "target"

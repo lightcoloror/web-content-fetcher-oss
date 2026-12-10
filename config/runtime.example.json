@@ -1,0 +1,9 @@
+{
+  "enabled": false,
+  "mode": "extraction",
+  "python": "C:/example/wcf-runtime/Scripts/python.exe",
+  "validation_receipt": "C:/example/wcf-runtime/validation.json",
+  "validation_sha256": "replace-only-after-successful-validation",
+  "process_supervisor": "C:/example/local-tools/windows_test_runtime.py",
+  "timeout_seconds": 15
+}

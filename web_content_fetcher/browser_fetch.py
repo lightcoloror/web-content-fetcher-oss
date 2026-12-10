@@ -41,7 +41,7 @@ class BrowserFetchOptions:
     user_data_dir: str = ""
     executable_path: str = ""
     storage_state: str = ""
-    wait_until: str = "load"
+    wait_until: str = "domcontentloaded"
     screenshot_path: str = ""
     html_path: str = ""
     image_assets_dir: str = ""
@@ -926,8 +926,28 @@ async def _fetch_with_browser(options: BrowserFetchOptions) -> BrowserFetchOutpu
         try:
             page = context.pages[0] if context.pages else await context.new_page()
             page.set_default_timeout(timeout_ms)
-            await page.goto(options.url, wait_until=options.wait_until, timeout=timeout_ms)
-            await page.wait_for_timeout(500)
+            wait_fallback_note = ""
+            try:
+                await page.goto(options.url, wait_until=options.wait_until, timeout=timeout_ms)
+            except Exception as exc:
+                if options.wait_until in {"load", "networkidle"} and "timeout" in f"{type(exc).__name__}:{exc}".lower():
+                    ready_state = ""
+                    try:
+                        ready_state = str(await page.evaluate("() => document.readyState || ''"))
+                    except Exception:
+                        ready_state = ""
+                    if ready_state in {"interactive", "complete"} and page.url and page.url != "about:blank":
+                        wait_fallback_note = f"{options.wait_until}_timeout_continued_at_{ready_state}"
+                    else:
+                        raise
+                else:
+                    raise
+            if options.wait_until == "domcontentloaded":
+                try:
+                    await page.wait_for_load_state("load", timeout=min(1500, max(300, timeout_ms // 10)))
+                except Exception:
+                    pass
+            await page.wait_for_timeout(300)
             overlay_metrics = {"enabled": bool(options.dismiss_obstructive_overlays), "clicked_count": 0}
             if options.dismiss_obstructive_overlays:
                 overlay_metrics = await _dismiss_obstructive_overlays(page, settle_ms=options.settle_ms)
@@ -979,6 +999,9 @@ async def _fetch_with_browser(options: BrowserFetchOptions) -> BrowserFetchOutpu
             visible_metrics["position_sweep"] = sweep_metrics
             visible_metrics["dismiss_obstructive_overlays"] = overlay_metrics
             visible_metrics["hidden_extraction_noise_cleanup"] = hidden_cleanup_metrics
+            visible_metrics["wait_until_used"] = options.wait_until
+            if wait_fallback_note:
+                visible_metrics["wait_until_fallback"] = wait_fallback_note
 
             image_assets = []
             if options.download_images and options.image_assets_dir:

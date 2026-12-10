@@ -116,3 +116,48 @@ class CaptureCompletenessTests(unittest.TestCase):
                                    'synthetic text ' * 50, 'text/plain', 'https://example.test/data', 'direct', [])
         self.assertEqual(result.capture_completeness['status'], 'not_applicable_non_html')
         self.assertEqual(result.capture_completeness['manual_capture'], {})
+
+    def test_tfoot_before_tbody_matches_visual_markdown_order_with_dom_index_preserved(self):
+        from web_content_fetcher.completeness import compare_body_blocks
+        from web_content_fetcher.html_extract import parse_html
+        raw = (
+            '<article><table>'
+            '<thead><tr><th>ColA</th><th>ColB</th></tr></thead>'
+            '<tfoot><tr><td>Total</td><td>100</td></tr></tfoot>'
+            '<tbody><tr><td>Row1</td><td>40</td></tr><tr><td>Row2</td><td>60</td></tr></tbody>'
+            '</table></article>'
+        )
+        visual_md = (
+            '| ColA | ColB |\n'
+            '| --- | --- |\n'
+            '| Row1 | 40 |\n'
+            '| Row2 | 60 |\n'
+            '| Total | 100 |'
+        )
+        body = parse_html(raw).children[0]
+        blocks = compare_body_blocks(body, visual_md)
+        self.assertEqual(blocks['checked_blocks'], 8)
+        self.assertEqual(blocks['missing'], [])
+        by_text = {item['text']: item for item in blocks['nodes']}
+        self.assertLess(by_text['Total']['dom_index'], by_text['Row1']['dom_index'])
+        self.assertEqual([item['text'] for item in blocks['nodes']], ['ColA', 'ColB', 'Row1', '40', 'Row2', '60', 'Total', '100'])
+
+    def test_decorative_heading_permalink_stripped_does_not_mark_missing_but_real_links_still_checked(self):
+        raw = (
+            '<article>'
+            '<h2 id="s1">Heading<a class="headerlink" href="#s1">¶</a></h2>'
+            '<h3>Sub<a href="#sub">§</a></h3>'
+            '<p>Read <a href="/real-guide">real guide</a> carefully.</p>'
+            '</article>'
+        )
+        complete_report = self.inspect(raw, '## Heading\n\n### Sub\n\nRead [real guide](/real-guide) carefully.')
+        self.assertEqual(complete_report['status'], 'complete_against_saved_dom')
+        self.assertEqual(complete_report['dom_links']['missing'], [])
+        self.assertEqual(complete_report['text_blocks']['missing'], [])
+        self.assertEqual(
+            [item['reason'] for item in complete_report['body_scope']['excluded_nodes']],
+            ['decorative_heading_permalink', 'decorative_heading_permalink'],
+        )
+        missing_link_report = self.inspect(raw, '## Heading\n\n### Sub\n\nRead carefully.')
+        self.assertEqual(missing_link_report['status'], 'partial')
+        self.assertEqual([item['text'] for item in missing_link_report['dom_links']['missing']], ['real guide'])
