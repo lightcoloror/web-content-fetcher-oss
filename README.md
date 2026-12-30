@@ -85,3 +85,9 @@ See [optional operator wrapper and isolated aggregation controls](docs/real-link
 ## Optional upstream regressions
 
 See [Selected upstream regressions](docs/selected-upstream-regressions.md) for the opt-in synthetic Trafilatura and MarkItDown tests and version requirements.
+
+## About the Author
+
+I’m [Bingcan (Lucas) Huang](https://tuyujia.com.cn/acan/), an insurance broker with a background in Chinese medicine who builds software with AI in his spare time.
+
+You can also browse [my other tools](https://tuyujia.com.cn/acan/tools.html) or read [how I got here](https://tuyujia.com.cn/acan/cv/index.html).
